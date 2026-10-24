@@ -31,11 +31,6 @@ if [ -z "$LATEST_VERSION" ]; then
     exit 1
 fi
 
-if [ ! -f "$SERVICE_FILE" ] || [ ! -f "$CADVISOR_SERVICE_FILE" ]; then
-    echo "Ошибка: Не найден один из файлов сервисов: $SERVICE_FILE, $CADVISOR_SERVICE_FILE." >&2
-    exit 1
-fi
-
 get_installed_version() {
     if [ -x "$INSTALL_DIR/node_exporter" ]; then
         "$INSTALL_DIR/node_exporter" --version 2>&1 |
@@ -110,6 +105,15 @@ install_service_file() {
     SOURCE_FILE=$1
     SERVICE_NAME=$2
     TARGET_FILE="$SYSTEMD_DIR/$SERVICE_NAME"
+
+    if [ ! -f "$SOURCE_FILE" ]; then
+        if [ -e "$TARGET_FILE" ]; then
+            echo "==> Локальный файл $SOURCE_FILE не найден; оставляем установленный $TARGET_FILE без изменений."
+            return
+        fi
+        echo "Ошибка: Не найден ни локальный файл $SOURCE_FILE, ни установленный $TARGET_FILE." >&2
+        return 1
+    fi
 
     if [ ! -e "$TARGET_FILE" ]; then
         echo "==> Файл $TARGET_FILE отсутствует; устанавливаем."
