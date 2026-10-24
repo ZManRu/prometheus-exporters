@@ -1,23 +1,69 @@
 #!/bin/bash
-set -e 
+set -e # Останавливать выполнение при любой ошибке
 
-mkdir tmp
+# Проверка прав суперпользователя
+if [ "$EUID" -ne 0 ]; then
+  echo "Пожалуйста, запустите скрипт от имени root (используйте sudo)"
+  exit 1
+fi
 
-# node-exporter
+# Переменные
+INSTALL_DIR="/usr/local/bin/node_exporter"
+SERVICE_FILE="node-exporter.service"
+TEMP_TAR="node_exp.tar.gz"
+
+echo "==> Получение ссылки на последнюю версию node_exporter..."
 NODE_EXP_LINK=$(
-    curl -s https://api.github.com/repos/prometheus/node_exporter/releases/latest \ | grep "browser_download_url.*linux-amd64.tar.gz" \
-    | cut -d : -f 2,3 \
-    | tr -d '\"'
-  )
-NODE_EXP_TAR="node_exp.tar.gz"
+    curl -s https://api.github.com/repos/prometheus/node_exporter/releases/latest | \
+    grep "browser_download_url.*linux-amd64.tar.gz" | \
+    cut -d '"' -f 4
+)
 
-cd tmp
-wget -O $NODE_EXP_TAR $NODE_EXP_LINK
-#tar -xf $NODE_EXP_TAR
-FOLDER_NAME=$(tar -xf $NODE_EXP_TAR | head -n 1 | cut -d '/' -f 1)
+if [ -z "$NODE_EXP_LINK" ]; then
+    echo "Ошибка: Не удалось получить ссылку на скачивание."
+    exit 1
+fi
 
-echo "Извлекли в $FOLDER_NAME"
+echo "Ссылка для скачивания: $NODE_EXP_LINK"
 
+echo "==> Скачивание архива..."
+wget -q --show-progress -O "$TEMP_TAR" "$NODE_EXP_LINK"
 
+echo "==> Создание директории $INSTALL_DIR и извлечение файлов..."
+mkdir -p "$INSTALL_DIR"
+# --strip-components=1 удаляет верхний уровень вложенности (node_exporter-x.x.x.linux-amd64)
+# и помещает содержимое (binary, LICENSE, NOTICE) прямо в INSTALL_DIR
+tar xzf "$TEMP_TAR" -C "$INSTALL_DIR" --strip-components=1
 
-#rm -R tmp
+echo "==> Очистка временных файлов..."
+rm -f "$TEMP_TAR"
+
+echo "==> Создание системного пользователя node_exporter..."
+if ! id -u node_exporter >/dev/null 2>&1; then
+    useradd --no-create-home --shell /bin/false node_exporter
+    echo "Пользователь node_exporter создан."
+else
+    echo "Пользователь node_exporter уже существует."
+fi
+
+echo "==> Настройка прав доступа..."
+chown -R node_exporter:node_exporter "$INSTALL_DIR"
+chmod +x "$INSTALL_DIR/node_exporter"
+
+echo "==> Установка systemd сервиса..."
+if [ -f "$SERVICE_FILE" ]; then
+    cp "$SERVICE_FILE" /etc/systemd/system/
+    echo "Файл сервиса скопирован в /etc/systemd/system/"
+else
+    echo "ОШИБКА: Файл $SERVICE_FILE не найден в текущей директории!"
+    exit 1
+fi
+
+echo "==> Перезагрузка демона systemd и запуск сервиса..."
+systemctl daemon-reload
+systemctl enable --now node-exporter
+
+echo "==> Статус сервиса node-exporter:"
+systemctl status node-exporter --no-pager
+
+echo "==> Готово! Node Exporter успешно установлен и запущен."
