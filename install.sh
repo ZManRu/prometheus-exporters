@@ -7,6 +7,8 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
 # Переменные
 INSTALL_DIR="/usr/local/bin/node_exporter"
 SERVICE_FILE="node-exporter.service"
@@ -104,31 +106,32 @@ CADVISOR_UNIT_CHANGED=0
 install_service_file() {
     SOURCE_FILE=$1
     SERVICE_NAME=$2
+    SOURCE_PATH="$SCRIPT_DIR/$SOURCE_FILE"
     TARGET_FILE="$SYSTEMD_DIR/$SERVICE_NAME"
 
-    if [ ! -f "$SOURCE_FILE" ]; then
+    if [ ! -f "$SOURCE_PATH" ]; then
         if [ -e "$TARGET_FILE" ]; then
-            echo "==> Локальный файл $SOURCE_FILE не найден; оставляем установленный $TARGET_FILE без изменений."
+            echo "==> Файл $SOURCE_PATH не найден; оставляем установленный $TARGET_FILE без изменений."
             return
         fi
-        echo "Ошибка: Не найден ни локальный файл $SOURCE_FILE, ни установленный $TARGET_FILE." >&2
+        echo "Ошибка: Не найден ни файл $SOURCE_PATH, ни установленный $TARGET_FILE." >&2
         return 1
     fi
 
     if [ ! -e "$TARGET_FILE" ]; then
         echo "==> Файл $TARGET_FILE отсутствует; устанавливаем."
-        cp "$SOURCE_FILE" "$TARGET_FILE"
+        cp "$SOURCE_PATH" "$TARGET_FILE"
         SYSTEMD_RELOAD_REQUIRED=1
         if [ "$SERVICE_NAME" = "node-exporter.service" ]; then
             NODE_EXPORTER_UNIT_CHANGED=1
         else
             CADVISOR_UNIT_CHANGED=1
         fi
-    elif cmp -s "$SOURCE_FILE" "$TARGET_FILE"; then
+    elif cmp -s "$SOURCE_PATH" "$TARGET_FILE"; then
         echo "==> Файл $TARGET_FILE актуален."
     else
         echo "==> Файл $TARGET_FILE устарел; обновляем."
-        cp "$SOURCE_FILE" "$TARGET_FILE"
+        cp "$SOURCE_PATH" "$TARGET_FILE"
         SYSTEMD_RELOAD_REQUIRED=1
         if [ "$SERVICE_NAME" = "node-exporter.service" ]; then
             NODE_EXPORTER_UNIT_CHANGED=1
