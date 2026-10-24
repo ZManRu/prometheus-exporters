@@ -11,11 +11,11 @@ fi
 INSTALL_DIR="/usr/local/bin/node_exporter"
 SERVICE_FILE="node-exporter.service"
 CADVISOR_SERVICE_FILE="cadvisor.service"
-TEMP_TAR="node_exp.tar.gz"
+SYSTEMD_DIR="/etc/systemd/system"
 
 echo "==> Получение ссылки на последнюю версию node_exporter..."
 NODE_EXP_LINK=$(
-    curl -s https://api.github.com/repos/prometheus/node_exporter/releases/latest | \
+    curl -fsSL https://api.github.com/repos/prometheus/node_exporter/releases/latest | \
     grep "browser_download_url.*linux-amd64.tar.gz" | \
     cut -d '"' -f 4
 )
@@ -25,24 +25,63 @@ if [ -z "$NODE_EXP_LINK" ]; then
     exit 1
 fi
 
-echo "Ссылка для скачивания: $NODE_EXP_LINK"
-
-echo "==> Скачивание архива..."
-if ! wget -q --show-progress -O "$TEMP_TAR" "$NODE_EXP_LINK"; then
-    echo "Ошибка: Не удалось скачать файл $NODE_EXP_LINK." >&2
+LATEST_VERSION=$(printf '%s\n' "$NODE_EXP_LINK" | sed -n 's/.*node_exporter-\([0-9][0-9.]*\)\.linux-amd64\.tar\.gz/\1/p')
+if [ -z "$LATEST_VERSION" ]; then
+    echo "Ошибка: Не удалось определить версию из ссылки $NODE_EXP_LINK." >&2
     exit 1
 fi
 
-echo "==> Создание директории $INSTALL_DIR и извлечение файлов..."
-mkdir -p "$INSTALL_DIR"
-# --strip-components=1 удаляет верхний уровень вложенности (node_exporter-x.x.x.linux-amd64)
-# и помещает содержимое (binary, LICENSE, NOTICE) прямо в INSTALL_DIR
-tar xzf "$TEMP_TAR" -C "$INSTALL_DIR" --strip-components=1
-
-echo "==> Очистка временных файлов..."
-if ! rm -f "$TEMP_TAR"; then
-    echo "Ошибка: Не удалось удалить временный файл." >&2
+if [ ! -f "$SERVICE_FILE" ] || [ ! -f "$CADVISOR_SERVICE_FILE" ]; then
+    echo "Ошибка: Не найден один из файлов сервисов: $SERVICE_FILE, $CADVISOR_SERVICE_FILE." >&2
     exit 1
+fi
+
+get_installed_version() {
+    if [ -x "$INSTALL_DIR/node_exporter" ]; then
+        "$INSTALL_DIR/node_exporter" --version 2>&1 |
+            sed -n 's/.*version \([^ ]*\).*/\1/p' |
+            head -n 1
+    fi
+}
+
+INSTALLED_VERSION=$(get_installed_version)
+if [ "$INSTALLED_VERSION" = "$LATEST_VERSION" ]; then
+    echo "==> node_exporter версии $INSTALLED_VERSION актуален; скачивание не требуется."
+else
+    if [ -n "$INSTALLED_VERSION" ]; then
+        echo "==> Обнаружен node_exporter версии $INSTALLED_VERSION, последняя версия — $LATEST_VERSION."
+    else
+        echo "==> Исполняемый файл node_exporter отсутствует или версия не определена."
+        echo "==> Последняя версия — $LATEST_VERSION."
+    fi
+
+    TEMP_DIR=$(mktemp -d)
+    trap 'rm -rf "$TEMP_DIR"' EXIT
+
+    echo "==> Скачивание node_exporter версии $LATEST_VERSION..."
+    if ! wget -q --show-progress -O "$TEMP_DIR/node_exp.tar.gz" "$NODE_EXP_LINK"; then
+        echo "Ошибка: Не удалось скачать файл $NODE_EXP_LINK." >&2
+        exit 1
+    fi
+
+    mkdir -p "$TEMP_DIR/unpacked"
+    tar xzf "$TEMP_DIR/node_exp.tar.gz" -C "$TEMP_DIR/unpacked" --strip-components=1
+    if [ ! -x "$TEMP_DIR/unpacked/node_exporter" ]; then
+        echo "Ошибка: В скачанном архиве отсутствует исполняемый файл node_exporter." >&2
+        exit 1
+    fi
+
+    DOWNLOADED_VERSION=$("$TEMP_DIR/unpacked/node_exporter" --version 2>&1 |
+        sed -n 's/.*version \([^ ]*\).*/\1/p' |
+        head -n 1)
+    if [ "$DOWNLOADED_VERSION" != "$LATEST_VERSION" ]; then
+        echo "Ошибка: Скачана версия ${DOWNLOADED_VERSION:-неизвестна}, ожидалась $LATEST_VERSION." >&2
+        exit 1
+    fi
+
+    echo "==> Установка node_exporter версии $DOWNLOADED_VERSION..."
+    mkdir -p "$INSTALL_DIR"
+    cp -a "$TEMP_DIR/unpacked/." "$INSTALL_DIR/"
 fi
 
 echo "==> Создание системного пользователя node_exporter..."
@@ -63,27 +102,75 @@ if ! chmod +x "$INSTALL_DIR/node_exporter"; then
     exit 1
 fi
 
-echo "==> Установка systemd сервиса..."
-if [ -f "$SERVICE_FILE" ]; then
-    cp "$SERVICE_FILE" /etc/systemd/system/
-    echo "Файл сервиса скопирован в /etc/systemd/system/"
+SYSTEMD_RELOAD_REQUIRED=0
+NODE_EXPORTER_UNIT_CHANGED=0
+CADVISOR_UNIT_CHANGED=0
+
+install_service_file() {
+    SOURCE_FILE=$1
+    SERVICE_NAME=$2
+    TARGET_FILE="$SYSTEMD_DIR/$SERVICE_NAME"
+
+    if [ ! -e "$TARGET_FILE" ]; then
+        echo "==> Файл $TARGET_FILE отсутствует; устанавливаем."
+        cp "$SOURCE_FILE" "$TARGET_FILE"
+        SYSTEMD_RELOAD_REQUIRED=1
+        if [ "$SERVICE_NAME" = "node-exporter.service" ]; then
+            NODE_EXPORTER_UNIT_CHANGED=1
+        else
+            CADVISOR_UNIT_CHANGED=1
+        fi
+    elif cmp -s "$SOURCE_FILE" "$TARGET_FILE"; then
+        echo "==> Файл $TARGET_FILE актуален."
+    else
+        echo "==> Файл $TARGET_FILE устарел; обновляем."
+        cp "$SOURCE_FILE" "$TARGET_FILE"
+        SYSTEMD_RELOAD_REQUIRED=1
+        if [ "$SERVICE_NAME" = "node-exporter.service" ]; then
+            NODE_EXPORTER_UNIT_CHANGED=1
+        else
+            CADVISOR_UNIT_CHANGED=1
+        fi
+    fi
+}
+
+echo "==> Проверка systemd unit-файлов..."
+install_service_file "$SERVICE_FILE" "node-exporter.service"
+install_service_file "$CADVISOR_SERVICE_FILE" "cadvisor.service"
+
+if [ "$SYSTEMD_RELOAD_REQUIRED" -eq 1 ]; then
+    echo "==> Обнаружены изменения unit-файлов; перезагружаем конфигурацию systemd..."
+    systemctl daemon-reload
 else
-    echo "ОШИБКА: Файл $SERVICE_FILE не найден в текущей директории!" >&2
-    exit 1
+    echo "==> Unit-файлы не изменились; daemon-reload не требуется."
 fi
 
-if [ -f "$CADVISOR_SERVICE_FILE" ]; then
-    cp "$CADVISOR_SERVICE_FILE" /etc/systemd/system/
-    echo "Файл сервиса $CADVISOR_SERVICE_FILE скопирован в /etc/systemd/system/"
+echo "==> Проверка и запуск сервисов..."
+NODE_EXPORTER_WAS_ACTIVE=0
+if systemctl is-active --quiet node-exporter; then
+    echo "==> node-exporter уже запущен."
+    NODE_EXPORTER_WAS_ACTIVE=1
 else
-    echo "ОШИБКА: Файл $CADVISOR_SERVICE_FILE не найден в текущей директории!" >&2
-    exit 1
+    echo "==> node-exporter не запущен."
 fi
-
-echo "==> Перезагрузка демона systemd и запуск сервиса..."
-systemctl daemon-reload
 systemctl enable --now node-exporter
+if [ "$NODE_EXPORTER_UNIT_CHANGED" -eq 1 ] && [ "$NODE_EXPORTER_WAS_ACTIVE" -eq 1 ]; then
+    echo "==> Unit-файл node-exporter изменён; перезапускаем сервис для применения изменений."
+    systemctl restart node-exporter
+fi
+
+CADVISOR_WAS_ACTIVE=0
+if systemctl is-active --quiet cadvisor; then
+    echo "==> cadvisor уже запущен."
+    CADVISOR_WAS_ACTIVE=1
+else
+    echo "==> cadvisor не запущен."
+fi
 systemctl enable --now cadvisor
+if [ "$CADVISOR_UNIT_CHANGED" -eq 1 ] && [ "$CADVISOR_WAS_ACTIVE" -eq 1 ]; then
+    echo "==> Unit-файл cadvisor изменён; перезапускаем сервис для применения изменений."
+    systemctl restart cadvisor
+fi
 
 echo "==> Статус сервиса node-exporter:"
 systemctl status node-exporter --no-pager
@@ -91,4 +178,4 @@ systemctl status node-exporter --no-pager
 echo "==> Статус сервиса cadvisor:"
 systemctl status cadvisor --no-pager
 
-echo "==> Готово! Node Exporter и cAdvisor успешно установлены и запущены."
+echo "==> Готово! Node Exporter версии $LATEST_VERSION и cAdvisor установлены и запущены."
