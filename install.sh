@@ -26,10 +26,11 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/usr/local/bin/node_exporter"
 SERVICE_FILE="node-exporter.service"
 CADVISOR_SERVICE_FILE="cadvisor.service"
+BLACKBOX_SERVICE_FILE="blackbox-exporter.service"
 SYSTEMD_DIR="/etc/systemd/system"
 
 if [ ! -x /usr/bin/docker ]; then
-    echo "Ошибка: Не найден Docker CLI по пути /usr/bin/docker, необходимый для cadvisor.service." >&2
+    echo "Ошибка: Не найден Docker CLI по пути /usr/bin/docker, необходимый для cadvisor.service и blackbox-exporter.service." >&2
     echo "Установите и настройте Docker Engine, затем запустите скрипт повторно." >&2
     exit 1
 fi
@@ -40,12 +41,12 @@ DOCKER_UNIT_INFO=$(systemctl show --property=LoadState docker.service 2>&1) || {
     exit 1
 }
 if ! printf '%s\n' "$DOCKER_UNIT_INFO" | grep -q '^LoadState=loaded$'; then
-    echo "Ошибка: docker.service не найден или недоступен в systemd; cadvisor.service требует Docker." >&2
+    echo "Ошибка: docker.service не найден или недоступен в systemd; cadvisor.service и blackbox-exporter.service требуют Docker." >&2
     echo "Установите Docker Engine с systemd unit docker.service и запустите скрипт повторно." >&2
     exit 1
 fi
 
-for SERVICE_FILE_TO_CHECK in "$SERVICE_FILE" "$CADVISOR_SERVICE_FILE"; do
+for SERVICE_FILE_TO_CHECK in "$SERVICE_FILE" "$CADVISOR_SERVICE_FILE" "$BLACKBOX_SERVICE_FILE"; do
     if [ ! -f "$SCRIPT_DIR/$SERVICE_FILE_TO_CHECK" ] &&
         [ ! -e "$SYSTEMD_DIR/$SERVICE_FILE_TO_CHECK" ]; then
         echo "Ошибка: Не найден файл $SCRIPT_DIR/$SERVICE_FILE_TO_CHECK и отсутствует установленный $SYSTEMD_DIR/$SERVICE_FILE_TO_CHECK." >&2
@@ -140,6 +141,7 @@ fi
 SYSTEMD_RELOAD_REQUIRED=0
 NODE_EXPORTER_UNIT_CHANGED=0
 CADVISOR_UNIT_CHANGED=0
+BLACKBOX_UNIT_CHANGED=0
 
 install_service_file() {
     SOURCE_FILE=$1
@@ -162,8 +164,10 @@ install_service_file() {
         SYSTEMD_RELOAD_REQUIRED=1
         if [ "$SERVICE_NAME" = "node-exporter.service" ]; then
             NODE_EXPORTER_UNIT_CHANGED=1
-        else
+        elif [ "$SERVICE_NAME" = "cadvisor.service" ]; then
             CADVISOR_UNIT_CHANGED=1
+        else
+            BLACKBOX_UNIT_CHANGED=1
         fi
     elif cmp -s "$SOURCE_PATH" "$TARGET_FILE"; then
         echo "==> Файл $TARGET_FILE актуален."
@@ -173,8 +177,10 @@ install_service_file() {
         SYSTEMD_RELOAD_REQUIRED=1
         if [ "$SERVICE_NAME" = "node-exporter.service" ]; then
             NODE_EXPORTER_UNIT_CHANGED=1
-        else
+        elif [ "$SERVICE_NAME" = "cadvisor.service" ]; then
             CADVISOR_UNIT_CHANGED=1
+        else
+            BLACKBOX_UNIT_CHANGED=1
         fi
     fi
 }
@@ -182,6 +188,7 @@ install_service_file() {
 echo "==> Проверка systemd unit-файлов..."
 install_service_file "$SERVICE_FILE" "node-exporter.service"
 install_service_file "$CADVISOR_SERVICE_FILE" "cadvisor.service"
+install_service_file "$BLACKBOX_SERVICE_FILE" "blackbox-exporter.service"
 
 if [ "$SYSTEMD_RELOAD_REQUIRED" -eq 1 ]; then
     echo "==> Обнаружены изменения unit-файлов; перезагружаем конфигурацию systemd..."
@@ -217,10 +224,26 @@ if [ "$CADVISOR_UNIT_CHANGED" -eq 1 ] && [ "$CADVISOR_WAS_ACTIVE" -eq 1 ]; then
     systemctl restart cadvisor
 fi
 
+BLACKBOX_WAS_ACTIVE=0
+if systemctl is-active --quiet blackbox-exporter; then
+    echo "==> blackbox-exporter уже запущен."
+    BLACKBOX_WAS_ACTIVE=1
+else
+    echo "==> blackbox-exporter не запущен."
+fi
+systemctl enable --now blackbox-exporter
+if [ "$BLACKBOX_UNIT_CHANGED" -eq 1 ] && [ "$BLACKBOX_WAS_ACTIVE" -eq 1 ]; then
+    echo "==> Unit-файл blackbox-exporter изменён; перезапускаем сервис для применения изменений."
+    systemctl restart blackbox-exporter
+fi
+
 echo "==> Статус сервиса node-exporter:"
 systemctl status node-exporter --no-pager
 
 echo "==> Статус сервиса cadvisor:"
 systemctl status cadvisor --no-pager
 
-echo "==> Готово! Node Exporter версии $LATEST_VERSION и cAdvisor latest установлены и запущены."
+echo "==> Статус сервиса blackbox-exporter:"
+systemctl status blackbox-exporter --no-pager
+
+echo "==> Готово! Node Exporter версии $LATEST_VERSION, cAdvisor и Blackbox Exporter latest установлены и запущены."
