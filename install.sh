@@ -7,13 +7,51 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+echo "==> Проверка необходимых команд..."
+MISSING_COMMANDS=()
+for COMMAND in dirname curl grep cut sed head wget tar mktemp cmp systemctl useradd id chown chmod cp mkdir rm; do
+    if ! command -v "$COMMAND" >/dev/null 2>&1; then
+        MISSING_COMMANDS+=("$COMMAND")
+    fi
+done
 
+if [ "${#MISSING_COMMANDS[@]}" -gt 0 ]; then
+    printf 'Ошибка: Не найдены необходимые команды: %s\n' "${MISSING_COMMANDS[*]}" >&2
+    echo "Установите отсутствующие пакеты средствами пакетного менеджера вашей системы и запустите скрипт повторно." >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # Переменные
 INSTALL_DIR="/usr/local/bin/node_exporter"
 SERVICE_FILE="node-exporter.service"
 CADVISOR_SERVICE_FILE="cadvisor.service"
 SYSTEMD_DIR="/etc/systemd/system"
+
+if [ ! -x /usr/bin/docker ]; then
+    echo "Ошибка: Не найден Docker CLI по пути /usr/bin/docker, необходимый для cadvisor.service." >&2
+    echo "Установите и настройте Docker Engine, затем запустите скрипт повторно." >&2
+    exit 1
+fi
+
+DOCKER_UNIT_INFO=$(systemctl show --property=LoadState docker.service 2>&1) || {
+    echo "Ошибка: Не удалось проверить docker.service через systemd:" >&2
+    printf '%s\n' "$DOCKER_UNIT_INFO" >&2
+    exit 1
+}
+if ! printf '%s\n' "$DOCKER_UNIT_INFO" | grep -q '^LoadState=loaded$'; then
+    echo "Ошибка: docker.service не найден или недоступен в systemd; cadvisor.service требует Docker." >&2
+    echo "Установите Docker Engine с systemd unit docker.service и запустите скрипт повторно." >&2
+    exit 1
+fi
+
+for SERVICE_FILE_TO_CHECK in "$SERVICE_FILE" "$CADVISOR_SERVICE_FILE"; do
+    if [ ! -f "$SCRIPT_DIR/$SERVICE_FILE_TO_CHECK" ] &&
+        [ ! -e "$SYSTEMD_DIR/$SERVICE_FILE_TO_CHECK" ]; then
+        echo "Ошибка: Не найден файл $SCRIPT_DIR/$SERVICE_FILE_TO_CHECK и отсутствует установленный $SYSTEMD_DIR/$SERVICE_FILE_TO_CHECK." >&2
+        exit 1
+    fi
+done
 
 echo "==> Получение ссылки на последнюю версию node_exporter..."
 NODE_EXP_LINK=$(
@@ -185,4 +223,4 @@ systemctl status node-exporter --no-pager
 echo "==> Статус сервиса cadvisor:"
 systemctl status cadvisor --no-pager
 
-echo "==> Готово! Node Exporter версии $LATEST_VERSION и cAdvisor установлены и запущены."
+echo "==> Готово! Node Exporter версии $LATEST_VERSION и cAdvisor latest установлены и запущены."
